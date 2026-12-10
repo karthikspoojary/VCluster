@@ -1,0 +1,903 @@
+package com.example.vcluster
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+
+// ---- Design tokens: royal blue, sun yellow and pin red, as in the GPS reference ----
+private val Bg = Color(0xFFF2F5FA)
+private val Panel = Color.White
+private val Track = Color(0xFFE3E9F2)
+private val Ink = Color(0xFF0F1B2D)
+private val Muted = Color(0xFF66768C)
+private val Accent = Color(0xFF1F5BFF)
+private val Warn = Color(0xFFF59E0B)
+private val Danger = Color(0xFFE5372E)
+private val Ok = Color(0xFF1FA971)
+private val PinRed = Color(0xFFE5372E)
+
+private val PanelShape = RoundedCornerShape(24.dp)
+private val ButtonShape = RoundedCornerShape(14.dp)
+
+private const val LOW_FUEL_PERCENT = 15
+private const val LOW_BATTERY_MV = 11_500
+
+class MainActivity : ComponentActivity() {
+
+    private var pendingAction: (() -> Unit)? = null
+    private var pendingNeedsPermission = true
+
+    private val bluetoothPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            if (result.values.all { it }) {
+                BleManager.startScan()
+            } else {
+                BleManager.statusText = "Bluetooth permission is needed to find the cluster"
+            }
+        }
+
+    private val locationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val action = pendingAction
+            val needed = pendingNeedsPermission
+            pendingAction = null
+            if (action != null) {
+                if (granted || !needed) action()
+                else Navigator.status = "Location permission is needed for navigation"
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val clear = android.graphics.Color.TRANSPARENT
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(clear, clear),
+            navigationBarStyle = SystemBarStyle.light(clear, clear)
+        )
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        initMaps(applicationContext)
+        BleManager.init(applicationContext)
+        Navigator.init(applicationContext)
+        if (hasBluetoothPermissions()) BleManager.autoConnect()
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = Accent,
+                    onPrimary = Color.White,
+                    background = Bg,
+                    surface = Panel,
+                    onSurface = Ink,
+                    onSurfaceVariant = Muted,
+                    outline = Color(0xFFC9D3E1)
+                )
+            ) {
+                AppRoot(
+                    onScan = ::scanWithPermission,
+                    onFind = ::findWithLocation,
+                    onStartTrip = ::startTripWithPermission
+                )
+            }
+        }
+    }
+
+    private fun bluetoothPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 31) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+
+    private fun hasBluetoothPermissions(): Boolean = bluetoothPermissions().all {
+        ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun scanWithPermission() {
+        val missing = bluetoothPermissions().filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) BleManager.startScan()
+        else bluetoothPermissionLauncher.launch(missing.toTypedArray())
+    }
+
+    /** Runs the action once location permission is granted. If [required] is false, the action
+     *  still runs after a refusal (search works without location, just not sorted by distance). */
+    private fun withLocation(required: Boolean, action: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+        } else {
+            pendingAction = action
+            pendingNeedsPermission = required
+            locationPermissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    private fun findWithLocation(query: String) =
+        withLocation(required = false) { Navigator.findDestination(query) }
+
+    private fun startTripWithPermission(simulate: Boolean) =
+        withLocation(required = true) { Navigator.start(simulate) }
+}
+
+// =====================================================================
+// Shell
+// =====================================================================
+
+@Composable
+private fun AppRoot(
+    onScan: () -> Unit,
+    onFind: (String) -> Unit,
+    onStartTrip: (Boolean) -> Unit
+) {
+    var tab by remember { mutableStateOf(0) }
+    var devMode by remember { mutableStateOf(false) }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = Bg, contentColor = Ink) {
+        if (Navigator.active) {
+            TripScreen()
+        } else {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Header(
+                    devMode = devMode,
+                    onStatusClick = { tab = 0 },
+                    onTitleLongPress = { devMode = !devMode }
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    if (tab == 0) ClusterTab(onScan, devMode) else DriveTab(onFind, onStartTrip)
+                }
+                TabBar(selected = tab, onSelect = { tab = it })
+            }
+        }
+    }
+}
+
+@Composable
+private fun Header(devMode: Boolean, onStatusClick: () -> Unit, onTitleLongPress: () -> Unit) {
+    val (label, color) = when {
+        Demo.running -> "Demo mode" to Warn
+        BleManager.state == ConnState.IDLE -> "Not connected" to Muted
+        BleManager.state == ConnState.SCANNING -> "Scanning" to Warn
+        BleManager.state == ConnState.CONNECTING -> "Connecting" to Warn
+        BleManager.state == ConnState.CONNECTED -> "Connected" to Ok
+        else -> "Reconnecting" to Warn
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.pointerInput(Unit) {
+                detectTapGestures(onLongPress = { onTitleLongPress() })
+            },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(36.dp).background(Accent, RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                ManeuverIcon(GattSpec.Maneuver.STRAIGHT, Modifier.size(20.dp), Color.White)
+            }
+            Spacer(Modifier.width(10.dp))
+            Text("VCluster", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            if (devMode) {
+                Spacer(Modifier.width(10.dp))
+                Chip("DEV", Warn)
+            }
+        }
+        Row(
+            modifier = Modifier.clickable { onStatusClick() },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.size(8.dp).background(color, CircleShape))
+            Spacer(Modifier.width(8.dp))
+            Text(label, fontSize = 14.sp, color = Muted)
+        }
+    }
+}
+
+@Composable
+private fun TabBar(selected: Int, onSelect: (Int) -> Unit) {
+    Surface(color = Panel, shadowElevation = 8.dp) {
+        Row(Modifier.fillMaxWidth()) {
+            listOf("Cluster", "Drive").forEachIndexed { i, label ->
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable { onSelect(i) }
+                        .padding(vertical = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        Modifier
+                            .width(28.dp)
+                            .height(3.dp)
+                            .background(
+                                if (selected == i) Accent else Color.Transparent,
+                                RoundedCornerShape(2.dp)
+                            )
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        label,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected == i) Accent else Muted
+                    )
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// Cluster tab
+// =====================================================================
+
+@Composable
+private fun ClusterTab(onScan: () -> Unit, devMode: Boolean) {
+    if (BleManager.state == ConnState.CONNECTED) ConnectedView(devMode)
+    else DisconnectedView(onScan, devMode)
+}
+
+@Composable
+private fun DisconnectedView(onScan: () -> Unit, devMode: Boolean) {
+    val state = BleManager.state
+    val busy = state == ConnState.CONNECTING || state == ConnState.RECONNECTING
+
+    Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+        ScanVisual(active = busy || state == ConnState.SCANNING)
+    }
+    Text(
+        "Connect your cluster",
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Text(
+        BleManager.statusText,
+        fontSize = 16.sp,
+        color = Muted,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    if (busy) {
+        OutlinedButton(
+            onClick = { BleManager.disconnect() },
+            shape = ButtonShape,
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) { Text("Cancel") }
+    } else {
+        PrimaryButton(
+            text = if (state == ConnState.SCANNING) "Scanning..." else "Scan for cluster",
+            enabled = state != ConnState.SCANNING,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            onClick = onScan
+        )
+    }
+
+    BleManager.devices.forEach { found ->
+        Surface(
+            color = Panel,
+            contentColor = Ink,
+            shape = RoundedCornerShape(18.dp),
+            shadowElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { BleManager.connect(found) }
+        ) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(found.name, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    Text(found.address, fontSize = 13.sp, color = Muted)
+                }
+                Text("${found.rssi} dBm", fontSize = 13.sp, color = Muted)
+            }
+        }
+    }
+
+    if (devMode && state == ConnState.IDLE) {
+        OutlinedButton(
+            onClick = { Demo.start() },
+            shape = ButtonShape,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Start demo mode") }
+    }
+}
+
+@Composable
+private fun ScanVisual(active: Boolean) {
+    val transition = rememberInfiniteTransition(label = "scan")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+        label = "phase"
+    )
+    Canvas(Modifier.size(150.dp)) {
+        val maxR = size.minDimension / 2
+        if (active) {
+            for (i in 0..2) {
+                val p = (phase + i / 3f) % 1f
+                drawCircle(
+                    Accent.copy(alpha = (1f - p) * 0.5f),
+                    radius = maxR * p,
+                    style = Stroke(2.dp.toPx())
+                )
+            }
+        } else {
+            drawCircle(Track, radius = maxR * 0.9f, style = Stroke(2.dp.toPx()))
+            drawCircle(Track, radius = maxR * 0.6f, style = Stroke(2.dp.toPx()))
+        }
+        drawCircle(if (active) Accent else Muted, radius = 8.dp.toPx())
+    }
+}
+
+@Composable
+private fun ConnectedView(devMode: Boolean) {
+    val fuel = BleManager.fuelPercent
+    val mv = BleManager.batteryMv
+    val fuelLow = fuel != null && fuel < LOW_FUEL_PERCENT
+    val batteryLow = mv != null && mv < LOW_BATTERY_MV
+
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ArcGauge(
+                    modifier = Modifier.weight(1f),
+                    fraction = (fuel ?: 0) / 100f,
+                    value = if (fuel != null) "$fuel%" else "--",
+                    label = "Fuel",
+                    color = if (fuelLow) Danger else Accent
+                )
+                ArcGauge(
+                    modifier = Modifier.weight(1f),
+                    fraction = (((mv ?: 10_000) - 10_000) / 4_500f).coerceIn(0f, 1f),
+                    value = if (mv != null) "%.1f V".format(mv / 1000f) else "--",
+                    label = "Battery",
+                    color = if (batteryLow) Danger else Accent
+                )
+            }
+            if (fuelLow || batteryLow) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (fuelLow) Chip("Low fuel", Danger)
+                    if (batteryLow) Chip("Low battery", Danger)
+                }
+            }
+        }
+    }
+
+    if (devMode) TestPanel()
+
+    OutlinedButton(
+        onClick = { if (Demo.running) Demo.stop() else BleManager.disconnect() },
+        shape = ButtonShape,
+        modifier = Modifier.fillMaxWidth().height(52.dp)
+    ) { Text(if (Demo.running) "Exit demo mode" else "Disconnect") }
+}
+
+@Composable
+private fun ArcGauge(
+    modifier: Modifier,
+    fraction: Float,
+    value: String,
+    label: String,
+    color: Color
+) {
+    val shown by animateFloatAsState(fraction.coerceIn(0f, 1f), label = "gauge")
+    Box(modifier.aspectRatio(1f), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize().padding(6.dp)) {
+            val stroke = 12.dp.toPx()
+            val arcSize = Size(size.width - stroke, size.height - stroke)
+            val topLeft = Offset(stroke / 2, stroke / 2)
+            drawArc(Track, 135f, 270f, false, topLeft, arcSize, style = Stroke(stroke, cap = StrokeCap.Round))
+            if (shown > 0f) {
+                drawArc(color, 135f, 270f * shown, false, topLeft, arcSize, style = Stroke(stroke, cap = StrokeCap.Round))
+            }
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(value, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Text(label, fontSize = 13.sp, color = Muted)
+        }
+    }
+}
+
+/** Developer-only controls to test the write characteristics by hand. */
+@Composable
+private fun TestPanel() {
+    var speed by remember { mutableFloatStateOf(0f) }
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Send to cluster", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                PrimaryButton(
+                    text = "Turn right, 250 m",
+                    onClick = { BleManager.sendNav(GattSpec.Maneuver.RIGHT, 250, "MG Road") }
+                )
+                OutlinedButton(
+                    onClick = { BleManager.sendNav(GattSpec.Maneuver.CLEAR, 0, "") },
+                    shape = ButtonShape
+                ) { Text("Clear") }
+            }
+            Text("Speed ${speed.toInt()} km/h", fontSize = 14.sp, color = Muted)
+            Slider(
+                value = speed,
+                onValueChange = { speed = it },
+                onValueChangeFinished = { BleManager.sendSpeed(speed.toInt()) },
+                valueRange = 0f..120f,
+                colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
+            )
+        }
+    }
+}
+
+// =====================================================================
+// Drive tab: search, results, route preview
+// =====================================================================
+
+@Composable
+private fun DriveTab(onFind: (String) -> Unit, onStartTrip: (Boolean) -> Unit) {
+    var query by remember { mutableStateOf("") }
+
+    Text("Where to?", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+
+    OutlinedTextField(
+        value = query,
+        onValueChange = { query = it },
+        label = { Text("Destination") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onFind(query) }),
+        shape = ButtonShape,
+        modifier = Modifier.fillMaxWidth()
+    )
+    PrimaryButton(
+        text = if (Navigator.busy) "Working..." else "Find place",
+        enabled = !Navigator.busy,
+        modifier = Modifier.fillMaxWidth().height(52.dp),
+        onClick = { onFind(query) }
+    )
+
+    OutlinedButton(
+        onClick = { Navigator.startOfflineDemo() },
+        shape = ButtonShape,
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Offline demo route") }
+
+    // Nearest matches, closest first
+    Navigator.results.forEach { place ->
+        Surface(
+            color = Panel,
+            contentColor = Ink,
+            shape = RoundedCornerShape(18.dp),
+            shadowElevation = 2.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { Navigator.selectPlace(place) }
+        ) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PinIcon()
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        place.name,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (place.detail.isNotEmpty()) {
+                        Text(
+                            place.detail,
+                            fontSize = 13.sp,
+                            color = Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                place.distanceMetres?.let {
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        formatDistance(it),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Accent
+                    )
+                }
+            }
+        }
+    }
+
+    Navigator.destinationName?.let { name -> RoutePreviewCard(name, onStartTrip) }
+
+    Text(Navigator.status, fontSize = 14.sp, color = Muted)
+}
+
+@Composable
+private fun RoutePreviewCard(name: String, onStartTrip: (Boolean) -> Unit) {
+    val hasRoute = Navigator.routePoints.size >= 2
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column {
+            Box(Modifier.fillMaxWidth().height(240.dp)) {
+                RouteMap(
+                    modifier = Modifier.fillMaxSize(),
+                    route = Navigator.routePoints,
+                    car = Navigator.position,
+                    bearing = 0f,
+                    destination = Navigator.destinationPoint,
+                    follow = false,
+                    interactive = false
+                )
+                if (!hasRoute) {
+                    Box(
+                        Modifier.fillMaxSize().background(Color(0xCCFFFFFF)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (Navigator.busy) "Finding your route..." else "Route unavailable",
+                            fontSize = 15.sp,
+                            color = Muted
+                        )
+                    }
+                }
+            }
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    name,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (hasRoute) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            formatDuration(Navigator.routeMinutes),
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Accent
+                        )
+                        Text(
+                            "  ·  ${formatDistance(Navigator.routeDistanceM)}",
+                            fontSize = 16.sp,
+                            color = Muted,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    PrimaryButton(
+                        text = "Start drive",
+                        enabled = !Navigator.busy && hasRoute,
+                        onClick = { onStartTrip(false) }
+                    )
+                    OutlinedButton(
+                        onClick = { onStartTrip(true) },
+                        enabled = !Navigator.busy && hasRoute,
+                        shape = ButtonShape
+                    ) { Text("Simulate drive") }
+                }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// Full-screen trip: map, blue turn banner, bottom info card
+// =====================================================================
+
+@Composable
+private fun TripScreen() {
+    val linked = BleManager.state == ConnState.CONNECTED
+    val (number, unit) = distanceParts(Navigator.distance)
+    val fuel = BleManager.fuelPercent
+    val mv = BleManager.batteryMv
+
+    Box(Modifier.fillMaxSize()) {
+        RouteMap(
+            modifier = Modifier.fillMaxSize(),
+            route = Navigator.routePoints,
+            car = Navigator.position,
+            bearing = Navigator.bearing,
+            destination = Navigator.destinationPoint,
+            follow = true,
+            interactive = true
+        )
+
+        // Next turn banner
+        Surface(
+            color = Accent,
+            contentColor = Color.White,
+            shape = RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp),
+            shadowElevation = 8.dp,
+            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                ManeuverIcon(
+                    Navigator.maneuver,
+                    Modifier.size(72.dp),
+                    Color.White,
+                    Color.White.copy(alpha = 0.35f)
+                )
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(number, fontSize = 44.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            " $unit",
+                            fontSize = 18.sp,
+                            color = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.padding(bottom = 7.dp)
+                        )
+                    }
+                    Text(
+                        Navigator.street.ifEmpty { "Continue" },
+                        fontSize = 18.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Trip info
+        Surface(
+            color = Panel,
+            contentColor = Ink,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            shadowElevation = 12.dp,
+            modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.navigationBarsPadding().padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            formatDuration(Navigator.etaMinutes),
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Accent
+                        )
+                        Text(
+                            "${formatDistance(Navigator.remainingMetres)}  ·  ${Navigator.speedKmh} km/h",
+                            fontSize = 14.sp,
+                            color = Muted
+                        )
+                    }
+                    Chip(
+                        if (linked) "Cluster linked" else "Cluster offline",
+                        if (linked) Ok else Muted
+                    )
+                }
+                if (linked && fuel != null && mv != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Chip("Fuel $fuel%", if (fuel < LOW_FUEL_PERCENT) Danger else Muted)
+                        Chip(
+                            "Battery %.1f V".format(mv / 1000f),
+                            if (mv < LOW_BATTERY_MV) Danger else Muted
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = { Navigator.stop() },
+                    shape = ButtonShape,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
+                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                ) { Text("Stop trip", fontWeight = FontWeight.SemiBold) }
+            }
+        }
+    }
+}
+
+// =====================================================================
+// Shared pieces
+// =====================================================================
+
+private fun formatDistance(metres: Int): String =
+    if (metres >= 1000) "%.1f km".format(metres / 1000f) else "$metres m"
+
+private fun formatDuration(minutes: Int): String =
+    if (minutes >= 60) "${minutes / 60} h ${minutes % 60} min" else "$minutes min"
+
+private fun distanceParts(metres: Int): Pair<String, String> =
+    if (metres >= 1000) "%.1f".format(metres / 1000f) to "km" else metres.toString() to "m"
+
+@Composable
+private fun PrimaryButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = ButtonShape,
+        modifier = modifier,
+        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.White)
+    ) { Text(text, fontWeight = FontWeight.SemiBold) }
+}
+
+@Composable
+private fun Chip(text: String, color: Color) {
+    Surface(color = color.copy(alpha = 0.14f), shape = RoundedCornerShape(50)) {
+        Text(
+            text,
+            color = color,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+        )
+    }
+}
+
+/** Red map pin, as used on the map and in the results list. */
+@Composable
+private fun PinIcon() {
+    Canvas(Modifier.size(28.dp)) {
+        val w = size.width
+        drawCircle(PinRed, radius = w * 0.3f, center = Offset(w * 0.5f, w * 0.38f))
+        val tip = Path().apply {
+            moveTo(w * 0.24f, w * 0.5f)
+            lineTo(w * 0.76f, w * 0.5f)
+            lineTo(w * 0.5f, w * 0.95f)
+            close()
+        }
+        drawPath(tip, PinRed)
+        drawCircle(Color.White, radius = w * 0.11f, center = Offset(w * 0.5f, w * 0.38f))
+    }
+}
+
+/** Arrow shape inside a square of side w, centred, scaled by s. Points up. */
+private fun arrowPath(w: Float, s: Float): Path {
+    fun p(v: Float) = w * (0.5f + (v - 0.5f) * s)
+    return Path().apply {
+        moveTo(p(0.5f), p(0.06f))
+        lineTo(p(0.9f), p(0.5f))
+        lineTo(p(0.64f), p(0.5f))
+        lineTo(p(0.64f), p(0.94f))
+        lineTo(p(0.36f), p(0.94f))
+        lineTo(p(0.36f), p(0.5f))
+        lineTo(p(0.1f), p(0.5f))
+        close()
+    }
+}
+
+@Composable
+private fun ManeuverIcon(
+    m: GattSpec.Maneuver,
+    modifier: Modifier,
+    color: Color = Accent,
+    ringColor: Color = Track
+) {
+    Canvas(modifier) {
+        val w = size.width
+        when (m) {
+            GattSpec.Maneuver.ARRIVED -> {
+                drawCircle(color, radius = w * 0.4f, style = Stroke(w * 0.08f))
+                drawCircle(color, radius = w * 0.16f)
+            }
+            GattSpec.Maneuver.ROUNDABOUT -> {
+                drawCircle(ringColor, radius = w * 0.44f, style = Stroke(w * 0.07f))
+                drawPath(arrowPath(w, 0.5f), color)
+            }
+            else -> {
+                val degrees = when (m) {
+                    GattSpec.Maneuver.LEFT -> -90f
+                    GattSpec.Maneuver.RIGHT -> 90f
+                    GattSpec.Maneuver.SLIGHT_LEFT -> -45f
+                    GattSpec.Maneuver.SLIGHT_RIGHT -> 45f
+                    GattSpec.Maneuver.U_TURN -> 180f
+                    else -> 0f
+                }
+                rotate(degrees) { drawPath(arrowPath(w, 0.9f), color) }
+            }
+        }
+    }
+}
