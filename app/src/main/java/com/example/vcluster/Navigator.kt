@@ -118,11 +118,11 @@ object Navigator {
             maneuver = step.m
             distance = (demoLeft / 10) * 10
             street = step.street
-            speedKmh = 54
+            speedKmh = simSpeedKmh
             remainingMetres = demoLeft + demoSteps.drop(demoIndex + 1).sumOf { it.metres }
             etaMinutes = max(1, (remainingMetres / 15.0 / 60.0).roundToInt())
-            pushToCluster(step.m, distance, step.street, 54.0)
-            demoLeft -= 15
+            pushToCluster(step.m, distance, step.street, simSpeedKmh.toDouble())
+            if (simSpeedKmh > 0) demoLeft -= max(1, (simSpeedKmh / 3.6).roundToInt())
             if (demoLeft <= 0) {
                 demoIndex++
                 demoLeft = demoSteps[demoIndex].metres
@@ -143,6 +143,7 @@ object Navigator {
     var street by mutableStateOf("")
     var speedKmh by mutableStateOf(0)
     var remainingMetres by mutableStateOf(0)
+    var simSpeedKmh by mutableStateOf(40)   // speed used by the simulated drive and the offline demo
     var etaMinutes by mutableStateOf(0)
 
     private const val MAX_RESULTS = 5
@@ -527,8 +528,8 @@ object Navigator {
     private val simTick = object : Runnable {
         override fun run() {
             if (!active || !simulating) return
-            advanceSim(15.0)
-            onPosition(simLat, simLon, 54.0)
+            advanceSim(simSpeedKmh / 3.6)
+            onPosition(simLat, simLon, simSpeedKmh.toDouble())
             val pts = current?.points
             if (active && pts != null && simPointIndex >= pts.size) {
                 finishArrival()

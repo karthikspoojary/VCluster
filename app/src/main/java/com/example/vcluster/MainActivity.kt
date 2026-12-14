@@ -784,6 +784,21 @@ private fun TripScreen() {
                         )
                     }
                 }
+                if (Navigator.simulating) {
+                    Column {
+                        Text(
+                            "Simulated speed: ${Navigator.simSpeedKmh} km/h",
+                            fontSize = 14.sp,
+                            color = Muted
+                        )
+                        Slider(
+                            value = Navigator.simSpeedKmh.toFloat(),
+                            onValueChange = { Navigator.simSpeedKmh = it.toInt() },
+                            valueRange = 0f..120f,
+                            colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
+                        )
+                    }
+                }
                 OutlinedButton(
                     onClick = { Navigator.stop() },
                     shape = ButtonShape,

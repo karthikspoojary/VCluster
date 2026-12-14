@@ -1,20 +1,29 @@
 package com.example.vcluster
 
 import java.util.UUID
+import kotlin.math.roundToInt
 
-/** Mirrors "Cluster BLE GATT Specification v1.0". Do not change values without updating the spec. */
+/**
+ * Matches the cluster firmware ("Smart_Cluster"). The protocol is plain ASCII text:
+ *  - Navigation write: "CLEAR", or "<STRAIGHT|LEFT|RIGHT|UTURN>,<metres>"
+ *  - Speed write: km/h as digits, 0 to 300
+ *  - Fuel notify: percent as digits, e.g. "65"
+ *  - Battery notify: volts with decimals, e.g. "12.40"
+ * Do not change values without updating the firmware.
+ */
 object GattSpec {
-    const val DEVICE_NAME = "VCluster"
+    const val DEVICE_NAME = "Smart_Cluster"
 
-    val SERVICE: UUID = UUID.fromString("7a1c0000-5b3e-4f8a-9c2d-e1f4a6b8c0d1")
-    val NAV: UUID = UUID.fromString("7a1c0001-5b3e-4f8a-9c2d-e1f4a6b8c0d1")
-    val SPEED: UUID = UUID.fromString("7a1c0002-5b3e-4f8a-9c2d-e1f4a6b8c0d1")
-    val FUEL: UUID = UUID.fromString("7a1c0003-5b3e-4f8a-9c2d-e1f4a6b8c0d1")
-    val BATTERY: UUID = UUID.fromString("7a1c0004-5b3e-4f8a-9c2d-e1f4a6b8c0d1")
+    val SERVICE: UUID = UUID.fromString("12345678-1234-1234-1234-123456789abc")
+    val BATTERY: UUID = UUID.fromString("12345678-1234-1234-1234-123456789ab1")
+    val FUEL: UUID = UUID.fromString("12345678-1234-1234-1234-123456789ab2")
+    val NAV: UUID = UUID.fromString("12345678-1234-1234-1234-123456789ab3")
+    val SPEED: UUID = UUID.fromString("12345678-1234-1234-1234-123456789ab4")
 
     /** Standard Client Characteristic Configuration Descriptor, needed to enable notifications. */
     val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
+    /** The app keeps all of these for its own screens; the cluster only understands four. */
     enum class Maneuver(val code: Int) {
         CLEAR(0),
         STRAIGHT(1),
@@ -27,37 +36,37 @@ object GattSpec {
         ARRIVED(8)
     }
 
-    /** Navigation packet: [maneuver u8][distance u16 LE][street ASCII, max 16 chars]. */
+    /** Navigation text, for example "RIGHT,250". The street name is not sent. */
     fun encodeNav(maneuver: Maneuver, distanceMetres: Int, street: String): ByteArray {
-        val distance = distanceMetres.coerceIn(0, 65535)
-        val name = street
-            .filter { it.code in 32..126 }
-            .take(16)
-            .toByteArray(Charsets.US_ASCII)
-        val out = ByteArray(3 + name.size)
-        out[0] = maneuver.code.toByte()
-        out[1] = (distance and 0xFF).toByte()
-        out[2] = ((distance shr 8) and 0xFF).toByte()
-        name.copyInto(out, 3)
-        return out
+        val text = when (maneuver) {
+            Maneuver.CLEAR, Maneuver.ARRIVED -> "CLEAR"
+            else -> {
+                val word = when (maneuver) {
+                    Maneuver.LEFT, Maneuver.SLIGHT_LEFT -> "LEFT"
+                    Maneuver.RIGHT, Maneuver.SLIGHT_RIGHT -> "RIGHT"
+                    Maneuver.U_TURN -> "UTURN"
+                    else -> "STRAIGHT" // straight and roundabout
+                }
+                "$word,${distanceMetres.coerceIn(0, 999_999)}"
+            }
+        }
+        return text.toByteArray(Charsets.US_ASCII)
     }
 
-    /** Speed packet: [km/h u16 LE]. */
-    fun encodeSpeed(kmh: Int): ByteArray {
-        val s = kmh.coerceIn(0, 65535)
-        return byteArrayOf((s and 0xFF).toByte(), ((s shr 8) and 0xFF).toByte())
-    }
+    /** Speed text, for example "45". */
+    fun encodeSpeed(kmh: Int): ByteArray =
+        kmh.coerceIn(0, 300).toString().toByteArray(Charsets.US_ASCII)
 
-    /** Fuel packet: [percent u8, 0..100]. */
-    fun decodeFuel(data: ByteArray): Int? {
-        if (data.isEmpty()) return null
-        val v = data[0].toInt() and 0xFF
-        return if (v > 100) null else v          // 255 = sensor invalid
-    }
+    /** Fuel text such as "65" gives 65. Anything else gives null. */
+    fun decodeFuel(data: ByteArray): Int? =
+        String(data, Charsets.US_ASCII).trim { it <= ' ' }
+            .toIntOrNull()
+            ?.takeIf { it in 0..100 }
 
-    fun decodeBatteryMv(data: ByteArray): Int? {
-        if (data.size < 2) return null
-        val v = (data[0].toInt() and 0xFF) or ((data[1].toInt() and 0xFF) shl 8)
-        return if (v == 65535) null else v       // 65535 = sensor invalid
-    }
+    /** Battery text such as "12.40" gives 12400 (millivolts). Anything else gives null. */
+    fun decodeBatteryMv(data: ByteArray): Int? =
+        String(data, Charsets.US_ASCII).trim { it <= ' ' }
+            .toFloatOrNull()
+            ?.let { (it * 1000f).roundToInt() }
+            ?.takeIf { it in 0..30_000 }
 }
