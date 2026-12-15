@@ -29,39 +29,20 @@ import kotlin.math.sqrt
 
 data class LatLng(val lat: Double, val lon: Double)
 
-/** One search result shown in the list. distanceMetres is null when the phone has no location. */
-data class Place(
-    val name: String,
-    val detail: String,
-    val lat: Double,
-    val lon: Double,
-    val distanceMetres: Int?
-)
+data class Place(val name: String, val detail: String, val lat: Double, val lon: Double, val distanceMetres: Int?)
 
 private data class Turn(
-    val type: GattSpec.Maneuver,
-    val lat: Double,
-    val lon: Double,
-    val street: String,
-    val lengthAfter: Int // metres from this turn to the next one
+    val type: GattSpec.Maneuver, val lat: Double, val lon: Double,
+    val street: String, val lengthAfter: Int
 )
 
 private class RouteInfo(
-    val turns: List<Turn>,
-    val points: List<LatLng>,
-    val totalMetres: Int,
-    val totalSeconds: Int,
-    val originLat: Double,
-    val originLon: Double,
-    val remainingFrom: IntArray // remainingFrom[i] = metres from turn i to the destination
+    val turns: List<Turn>, val points: List<LatLng>, val totalMetres: Int, val totalSeconds: Int,
+    val originLat: Double, val originLon: Double, val remainingFrom: IntArray
 )
 
-/**
- * Turn-by-turn logic. Finds places (Nominatim), fetches routes (OSRM), follows the phone's GPS
- * (or a simulated drive along the road), re-routes when the car leaves the route, and sends the
- * next turn to the cluster over BLE.
- * The UI only reads the state fields and calls findDestination / selectPlace / start / stop.
- */
+/** Finds places (Nominatim), fetches routes (OSRM), follows GPS (or a simulated car on the route),
+ *  re-routes when off route, and sends the next turn to the cluster. Speed is handled by SpeedSource. */
 @SuppressLint("MissingPermission")
 object Navigator {
 
@@ -74,91 +55,43 @@ object Navigator {
     var active by mutableStateOf(false)
     var simulating by mutableStateOf(false)
     var rerouting by mutableStateOf(false)
-    // ----- Offline demo drive: no internet, no GPS, no map needed -----
-    private class DemoStep(val m: GattSpec.Maneuver, val metres: Int, val street: String)
+    var carSaved by mutableStateOf(false)
 
-    private val demoSteps = listOf(
-        DemoStep(GattSpec.Maneuver.STRAIGHT, 600, "College Road"),
-        DemoStep(GattSpec.Maneuver.RIGHT, 400, "MG Road"),
-        DemoStep(GattSpec.Maneuver.LEFT, 300, "Market Street"),
-        DemoStep(GattSpec.Maneuver.ROUNDABOUT, 200, "Circle"),
-        DemoStep(GattSpec.Maneuver.SLIGHT_LEFT, 250, "Station Road"),
-        DemoStep(GattSpec.Maneuver.ARRIVED, 0, "")
-    )
-    private var demoIndex = 0
-    private var demoLeft = 0
-    private var demoRunning = false
-
-    fun startOfflineDemo() {
-        if (active) stop()
-        results = emptyList()
-        clearDestination()
-        demoIndex = 0
-        demoLeft = demoSteps[0].metres
-        lastSentAt = 0L
-        lastNavSentAt = 0L
-        lastSentManeuver = null
-        lastSentDistance = -1
-        demoRunning = true
-        simulating = true
-        active = true
-        status = "Offline demo drive"
-        main.post(demoTick)
-    }
-
-    private val demoTick = object : Runnable {
-        override fun run() {
-            if (!active || !demoRunning) return
-            val step = demoSteps[demoIndex]
-            if (step.m == GattSpec.Maneuver.ARRIVED) {
-                demoRunning = false
-                finishArrival()
-                return
-            }
-            maneuver = step.m
-            distance = (demoLeft / 10) * 10
-            street = step.street
-            speedKmh = simSpeedKmh
-            remainingMetres = demoLeft + demoSteps.drop(demoIndex + 1).sumOf { it.metres }
-            etaMinutes = max(1, (remainingMetres / 15.0 / 60.0).roundToInt())
-            pushToCluster(step.m, distance, step.street, simSpeedKmh.toDouble())
-            if (simSpeedKmh > 0) demoLeft -= max(1, (simSpeedKmh / 3.6).roundToInt())
-            if (demoLeft <= 0) {
-                demoIndex++
-                demoLeft = demoSteps[demoIndex].metres
-            }
-            main.postDelayed(this, 1000)
-        }
-    }
-    // Route preview and map
+    // Map data, kept ready for a future firmware map feature
     var routePoints by mutableStateOf<List<LatLng>>(emptyList())
     var routeDistanceM by mutableStateOf(0)
     var routeMinutes by mutableStateOf(0)
     var position by mutableStateOf<LatLng?>(null)
     var bearing by mutableStateOf(0f)
+    var nextTurnPoint by mutableStateOf<LatLng?>(null)
 
     // Live trip
     var maneuver by mutableStateOf(GattSpec.Maneuver.CLEAR)
     var distance by mutableStateOf(0)
     var street by mutableStateOf("")
-    var speedKmh by mutableStateOf(0)
     var remainingMetres by mutableStateOf(0)
-    var simSpeedKmh by mutableStateOf(40)   // speed used by the simulated drive and the offline demo
     var etaMinutes by mutableStateOf(0)
 
+    /** Current speed, from live GPS or the simulated drive. */
+    val speedKmh: Int get() = SpeedSource.currentKmh
+
+    /** Speed of the simulated drive. */
+    var simSpeedKmh: Int
+        get() = SpeedSource.simulatedKmh
+        set(value) { SpeedSource.simulatedKmh = value }
+
     private const val MAX_RESULTS = 5
-    private val SEARCH_RADII_DEGREES = doubleArrayOf(0.75, 2.5) // about 80 km, then 275 km
+    private val SEARCH_RADII_DEGREES = doubleArrayOf(0.75, 2.5)
     private const val FRESH_LOCATION_MS = 2 * 60_000L
     private const val LOCATION_WAIT_MS = 8_000L
     private const val FAR_AWAY_METRES = 100_000
     private const val REUSE_PREVIEW_WITHIN_METRES = 300
-
-    // Off-route detection
-    private const val ON_ROUTE_METRES = 40.0        // within this: the car has joined the route
-    private const val OFF_ROUTE_METRES = 60.0       // further than this counts as off route
-    private const val REROUTE_AFTER_FIXES = 3       // in a row
-    private const val MAX_ACCURACY_METRES = 50f     // ignore poor GPS fixes
+    private const val ON_ROUTE_METRES = 40.0
+    private const val OFF_ROUTE_METRES = 60.0
+    private const val REROUTE_AFTER_FIXES = 3
+    private const val MAX_ACCURACY_METRES = 50f
     private const val REROUTE_COOLDOWN_MS = 10_000L
+    private const val PREFS = "vcluster"
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var appContext: Context
@@ -167,6 +100,7 @@ object Navigator {
     private var hasDestination = false
     private var destLat = 0.0
     private var destLon = 0.0
+    private var autoPick = false
 
     private var preview: RouteInfo? = null
     private var current: RouteInfo? = null
@@ -191,21 +125,25 @@ object Navigator {
         if (::locationManager.isInitialized) return
         appContext = context.applicationContext
         locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        carSaved = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).contains("car")
     }
 
-    // ----- Step 1: search for places, nearest first -----
+    // ----- Search -----
 
     fun findDestination(query: String) {
         val q = query.trim()
-        if (q.isEmpty()) {
-            status = "Enter a destination first"
-            return
-        }
+        if (q.isEmpty()) { status = "Enter a destination first"; return }
         busy = true
         results = emptyList()
         clearDestination()
         status = "Finding your location..."
         withLocation { origin -> runSearch(q, origin) }
+    }
+
+    /** Low-fuel helper: searches for petrol stations and picks the nearest one. */
+    fun findNearestPump() {
+        autoPick = true
+        findDestination("petrol station")
     }
 
     private fun clearDestination() {
@@ -223,13 +161,11 @@ object Navigator {
         Thread {
             try {
                 val encoded = URLEncoder.encode(q, "UTF-8")
-                val base = "https://nominatim.openstreetmap.org/search?format=json" +
-                        "&countrycodes=in&q=$encoded"
-
+                val base = "https://nominatim.openstreetmap.org/search?format=json&countrycodes=in&q=$encoded"
                 var raw = JSONArray("[]")
                 if (origin != null) {
                     for ((i, radius) in SEARCH_RADII_DEGREES.withIndex()) {
-                        if (i > 0) Thread.sleep(1100) // Nominatim allows 1 request per second
+                        if (i > 0) Thread.sleep(1100)   // Nominatim allows 1 request per second
                         val box = "${origin.longitude - radius},${origin.latitude + radius}," +
                                 "${origin.longitude + radius},${origin.latitude - radius}"
                         raw = JSONArray(httpGet("$base&limit=20&viewbox=$box&bounded=1"))
@@ -250,15 +186,10 @@ object Navigator {
                     val parts = o.getString("display_name").split(",").map { it.trim() }
                     val key = parts[0] + "%.3f,%.3f".format(lat, lon)
                     if (!seen.add(key)) continue
-                    val dist = origin?.let {
-                        haversine(it.latitude, it.longitude, lat, lon).roundToInt()
-                    }
-                    places.add(
-                        Place(parts[0], parts.drop(1).take(2).joinToString(", "), lat, lon, dist)
-                    )
+                    val dist = origin?.let { haversine(it.latitude, it.longitude, lat, lon).roundToInt() }
+                    places.add(Place(parts[0], parts.drop(1).take(2).joinToString(", "), lat, lon, dist))
                 }
-                val top = (if (origin != null) places.sortedBy { it.distanceMetres } else places)
-                    .take(MAX_RESULTS)
+                val top = (if (origin != null) places.sortedBy { it.distanceMetres } else places).take(MAX_RESULTS)
 
                 main.post {
                     busy = false
@@ -267,13 +198,17 @@ object Navigator {
                     status = when {
                         top.isEmpty() -> "No place found. Try a more specific name."
                         origin == null -> "No location fix, so results are not sorted by distance."
-                        closest != null && closest > FAR_AWAY_METRES ->
-                            "Nothing close by. These are the nearest we found."
+                        closest != null && closest > FAR_AWAY_METRES -> "Nothing close by. These are the nearest we found."
                         else -> "Pick your destination"
                     }
+                    if (autoPick) {
+                        autoPick = false
+                        top.firstOrNull()?.let { selectPlace(it) }
+                    }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 main.post {
+                    autoPick = false
                     busy = false
                     status = "Search failed. Check your internet connection."
                 }
@@ -281,7 +216,6 @@ object Navigator {
         }.start()
     }
 
-    /** Picks a result, then fetches the route so the map can preview it. */
     fun selectPlace(place: Place) {
         destLat = place.lat
         destLon = place.lon
@@ -312,9 +246,8 @@ object Navigator {
                     val route = fetchRoute(oLat, oLon, dLat, dLon)
                     main.post {
                         busy = false
-                        if (route == null) {
-                            status = "No driving route found."
-                        } else {
+                        if (route == null) status = "No driving route found."
+                        else {
                             preview = route
                             routePoints = route.points
                             routeDistanceM = route.totalMetres
@@ -322,23 +255,37 @@ object Navigator {
                             status = "Route ready"
                         }
                     }
-                } catch (e: Exception) {
-                    main.post {
-                        busy = false
-                        status = "Route request failed. Check your internet connection."
-                    }
+                } catch (_: Exception) {
+                    main.post { busy = false; status = "Route request failed. Check your internet connection." }
                 }
             }.start()
         }
     }
 
-    // ----- Step 2: begin the trip -----
+    // ----- Find my car -----
+
+    private fun saveCar(lat: Double, lon: Double) {
+        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("car", "$lat,$lon").apply()
+        carSaved = true
+    }
+
+    fun saveParkingHere() = withLocation { loc ->
+        if (loc != null) { saveCar(loc.latitude, loc.longitude); status = "Parking spot saved" }
+        else status = "No location yet. Turn on Location and try again."
+    }
+
+    fun goToCar() {
+        val raw = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("car", null) ?: return
+        val p = raw.split(",")
+        if (p.size < 2) return
+        selectPlace(Place("My car", "Saved parking spot", p[0].toDouble(), p[1].toDouble(), null))
+    }
+
+    // ----- Start a trip -----
 
     fun start(simulate: Boolean) {
-        if (!hasDestination) {
-            status = "Find a destination first"
-            return
-        }
+        if (DemoMode.active) { status = "Exit demo mode first"; return }
+        if (!hasDestination) { status = "Find a destination first"; return }
         if (active) stop()
         busy = true
         status = "Finding your location..."
@@ -351,16 +298,11 @@ object Navigator {
             }
             val oLat = origin.latitude
             val oLon = origin.longitude
-
-            // Reuse the route from the preview when the phone has not moved far since.
             val p = preview
-            if (p != null &&
-                haversine(oLat, oLon, p.originLat, p.originLon) < REUSE_PREVIEW_WITHIN_METRES
-            ) {
+            if (p != null && haversine(oLat, oLon, p.originLat, p.originLon) < REUSE_PREVIEW_WITHIN_METRES) {
                 beginTrip(p, simulate, oLat, oLon)
                 return@withLocation
             }
-
             status = "Getting route..."
             val dLat = destLat
             val dLon = destLon
@@ -368,24 +310,16 @@ object Navigator {
                 try {
                     val route = fetchRoute(oLat, oLon, dLat, dLon)
                     main.post {
-                        if (route == null) {
-                            busy = false
-                            status = "No driving route found."
-                        } else {
-                            beginTrip(route, simulate, oLat, oLon)
-                        }
+                        if (route == null) { busy = false; status = "No driving route found." }
+                        else beginTrip(route, simulate, oLat, oLon)
                     }
-                } catch (e: Exception) {
-                    main.post {
-                        busy = false
-                        status = "Route request failed. Check your internet connection."
-                    }
+                } catch (_: Exception) {
+                    main.post { busy = false; status = "Route request failed. Check your internet connection." }
                 }
             }.start()
         }
     }
 
-    /** Blocking network call: run it on a background thread. */
     private fun fetchRoute(oLat: Double, oLon: Double, dLat: Double, dLon: Double): RouteInfo? {
         val url = "https://router.project-osrm.org/route/v1/driving/" +
                 "$oLon,$oLat;$dLon,$dLat?steps=true&overview=full&geometries=geojson"
@@ -402,68 +336,53 @@ object Navigator {
 
         val steps = route.getJSONArray("legs").getJSONObject(0).getJSONArray("steps")
         val list = mutableListOf<Turn>()
-        for (i in 1 until steps.length()) { // step 0 is "depart"
+        for (i in 1 until steps.length()) {   // step 0 is "depart"
             val s = steps.getJSONObject(i)
             val m = s.getJSONObject("maneuver")
             val loc = m.getJSONArray("location")
             list.add(
                 Turn(
                     mapManeuver(m.optString("type"), m.optString("modifier")),
-                    loc.getDouble(1),
-                    loc.getDouble(0),
-                    s.optString("name"),
+                    loc.getDouble(1), loc.getDouble(0), s.optString("name"),
                     s.optDouble("distance", 0.0).roundToInt()
                 )
             )
         }
-
         val remaining = IntArray(list.size)
         var sum = 0
-        for (i in list.indices.reversed()) {
-            sum += list[i].lengthAfter
-            remaining[i] = sum
-        }
+        for (i in list.indices.reversed()) { sum += list[i].lengthAfter; remaining[i] = sum }
         return RouteInfo(
-            list,
-            points,
-            route.optDouble("distance", 0.0).roundToInt(),
-            route.optDouble("duration", 0.0).roundToInt(),
-            oLat,
-            oLon,
-            remaining
+            list, points, route.optDouble("distance", 0.0).roundToInt(),
+            route.optDouble("duration", 0.0).roundToInt(), oLat, oLon, remaining
         )
     }
 
     private fun beginTrip(route: RouteInfo, simulate: Boolean, lat: Double, lon: Double) {
         busy = false
-        if (route.turns.isEmpty()) {
-            status = "Route is too short"
-            return
-        }
+        if (route.turns.isEmpty()) { status = "Route is too short"; return }
         applyRoute(route)
         lastSentAt = 0L
         lastNavSentAt = 0L
         lastRerouteAt = 0L
         rerouting = false
         active = true
-        main.postDelayed(heartbeat, 1000)
         simulating = simulate
         status = if (simulate) "Simulated drive" else "Navigating"
 
         if (simulate) {
+            SpeedSource.useSimulated(if (SpeedSource.simulatedKmh > 0) SpeedSource.simulatedKmh else 40)
             val first = route.points.firstOrNull() ?: LatLng(lat, lon)
             simLat = first.lat
             simLon = first.lon
             simPointIndex = 1
-            onPosition(simLat, simLon, 0.0)
+            onPosition(simLat, simLon)
             main.postDelayed(simTick, 1000)
         } else {
-            onPosition(lat, lon, 0.0)
+            CrashDetector.arm()
+            onPosition(lat, lon)
             try {
-                locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener
-                )
-            } catch (e: Exception) {
+                locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gpsListener)
+            } catch (_: Exception) {
                 status = "Could not start GPS. Turn on Location and try again."
                 stopTracking()
                 active = false
@@ -471,7 +390,6 @@ object Navigator {
         }
     }
 
-    /** Makes a route the current one: used at the start of a trip and after re-routing. */
     private fun applyRoute(route: RouteInfo) {
         current = route
         turns = route.turns
@@ -482,72 +400,54 @@ object Navigator {
         minDistance = Double.MAX_VALUE
         offRouteFixes = 0
         joinedRoute = false
-        lastSentManeuver = null // makes the next update send the new turn to the cluster
+        lastSentManeuver = null
         lastSentDistance = -1
+        MapStreamer.routeChanged()
     }
 
+    /** Stops the trip and tells the cluster to clear its navigation. */
     fun stop() {
+        val wasSimulated = simulating
         stopTracking()
         active = false
         rerouting = false
         maneuver = GattSpec.Maneuver.CLEAR
         distance = 0
         street = ""
-        speedKmh = 0
         remainingMetres = 0
         etaMinutes = 0
+        nextTurnPoint = null
         status = "Trip stopped"
         BleManager.sendNav(GattSpec.Maneuver.CLEAR, 0, "")
-        BleManager.sendSpeed(0)
+        MapStreamer.stop()
+        if (!wasSimulated) {
+            position?.let { saveCar(it.lat, it.lon) }
+            TripStats.saveAndReset(appContext)
+        }
     }
 
     private fun stopTracking() {
         main.removeCallbacks(simTick)
-        main.removeCallbacks(heartbeat)
-        demoRunning = false
-        main.removeCallbacks(demoTick)
-        try {
-            locationManager.removeUpdates(gpsListener)
-        } catch (_: Exception) {
-        }
+        try { locationManager.removeUpdates(gpsListener) } catch (_: Exception) { }
+        CrashDetector.disarm()
+        if (simulating) SpeedSource.useLive()
         simulating = false
     }
 
     // ----- Following the position -----
 
     private val gpsListener = LocationListener { loc ->
-        onPosition(
-            loc.latitude,
-            loc.longitude,
-            if (loc.hasSpeed()) loc.speed * 3.6 else 0.0,
-            if (loc.hasAccuracy()) loc.accuracy else 0f
-        )
+        onPosition(loc.latitude, loc.longitude, if (loc.hasAccuracy()) loc.accuracy else 0f)
     }
 
-    /** Simulated drive: a virtual car follows the real road line at 54 km/h. */
+    /** Simulated drive: a virtual car follows the real road line at the simulated speed. */
     private val simTick = object : Runnable {
         override fun run() {
             if (!active || !simulating) return
             advanceSim(simSpeedKmh / 3.6)
-            onPosition(simLat, simLon, simSpeedKmh.toDouble())
+            onPosition(simLat, simLon)
             val pts = current?.points
-            if (active && pts != null && simPointIndex >= pts.size) {
-                finishArrival()
-                return
-            }
-            main.postDelayed(this, 1000)
-        }
-    }
-    private val heartbeat = object : Runnable {
-        override fun run() {
-            if (!active) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastSentAt >= 3000) {
-                BleManager.sendNav(maneuver, distance, street)
-                BleManager.sendSpeed(speedKmh)
-                lastSentAt = now
-                lastNavSentAt = now
-            }
+            if (active && pts != null && simPointIndex >= pts.size) { finishArrival(); return }
             main.postDelayed(this, 1000)
         }
     }
@@ -559,10 +459,7 @@ object Navigator {
             val next = pts[simPointIndex]
             val d = haversine(simLat, simLon, next.lat, next.lon)
             if (d <= left) {
-                simLat = next.lat
-                simLon = next.lon
-                left -= d
-                simPointIndex++
+                simLat = next.lat; simLon = next.lon; left -= d; simPointIndex++
             } else {
                 val f = left / d
                 simLat += (next.lat - simLat) * f
@@ -572,9 +469,8 @@ object Navigator {
         }
     }
 
-    private fun onPosition(lat: Double, lon: Double, kmh: Double, accuracy: Float = 0f) {
+    private fun onPosition(lat: Double, lon: Double, accuracy: Float = 0f) {
         if (!active) return
-        speedKmh = kmh.roundToInt()
 
         val prev = position
         position = LatLng(lat, lon)
@@ -591,17 +487,11 @@ object Navigator {
         val reached = d < 25
         val passed = minDistance < 60 && d > minDistance + 30
         if (reached || passed) {
-            if (target.type == GattSpec.Maneuver.ARRIVED) {
-                finishArrival()
-                return
-            }
+            if (target.type == GattSpec.Maneuver.ARRIVED) { finishArrival(); return }
             index++
             minDistance = Double.MAX_VALUE
-            if (index >= turns.size) {
-                finishArrival()
-                return
-            }
-            onPosition(lat, lon, kmh, accuracy)
+            if (index >= turns.size) { finishArrival(); return }
+            onPosition(lat, lon, accuracy)
             return
         }
 
@@ -618,25 +508,21 @@ object Navigator {
         maneuver = target.type
         distance = rounded
         street = target.street
-        pushToCluster(target.type, rounded, target.street, kmh)
+        nextTurnPoint = LatLng(target.lat, target.lon)
+        pushToCluster(target.type, rounded, target.street)
+        MapStreamer.update(LatLng(lat, lon), bearing, routePoints)
     }
 
     // ----- Re-routing -----
 
-    /** Counts consecutive fixes far from the route line, and re-routes after a few in a row.
-     *  Only starts checking once the car has been near the route, so a start point that is a
-     *  little off the road does not trigger it. Simulated drives never leave the route. */
     private fun checkOffRoute(lat: Double, lon: Double, accuracy: Float) {
         if (simulating || rerouting) return
         if (accuracy > MAX_ACCURACY_METRES) return
         val pts = current?.points ?: return
-
         val d = distanceToRoute(lat, lon, pts)
         if (d <= ON_ROUTE_METRES) joinedRoute = true
         if (!joinedRoute) return
-
         if (d > OFF_ROUTE_METRES) offRouteFixes++ else offRouteFixes = 0
-
         val now = SystemClock.elapsedRealtime()
         if (offRouteFixes >= REROUTE_AFTER_FIXES && now - lastRerouteAt > REROUTE_COOLDOWN_MS) {
             offRouteFixes = 0
@@ -648,6 +534,7 @@ object Navigator {
         rerouting = true
         lastRerouteAt = SystemClock.elapsedRealtime()
         status = "Off route. Finding a new route..."
+        BleManager.sendNav(GattSpec.Maneuver.CLEAR, 0, "")   // the old instruction is no longer valid
         val dLat = destLat
         val dLon = destLon
         Thread {
@@ -656,14 +543,10 @@ object Navigator {
                 main.post {
                     rerouting = false
                     if (!active) return@post
-                    if (route != null && route.turns.isNotEmpty()) {
-                        applyRoute(route)
-                        status = "Navigating"
-                    } else {
-                        status = "Could not find a new route. Trying again..."
-                    }
+                    if (route != null && route.turns.isNotEmpty()) { applyRoute(route); status = "Navigating" }
+                    else status = "Could not find a new route. Trying again..."
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 main.post {
                     rerouting = false
                     if (active) status = "Could not re-route. Check your internet connection."
@@ -672,7 +555,6 @@ object Navigator {
         }.start()
     }
 
-    /** Shortest distance in metres from a point to the route line. */
     private fun distanceToRoute(lat: Double, lon: Double, pts: List<LatLng>): Double {
         if (pts.size < 2) return 0.0
         val metresPerDegLat = 110_540.0
@@ -696,60 +578,58 @@ object Navigator {
     }
 
     private fun finishArrival() {
+        val wasSimulated = simulating
         maneuver = GattSpec.Maneuver.ARRIVED
         distance = 0
         street = ""
-        BleManager.sendNav(GattSpec.Maneuver.ARRIVED, 0, "")
+        BleManager.sendNav(GattSpec.Maneuver.CLEAR, 0, "")   // the cluster has no arrival screen
+        MapStreamer.stop()
         stopTracking()
         active = false
         rerouting = false
         clearDestination()
         remainingMetres = 0
         etaMinutes = 0
+        nextTurnPoint = null
+        if (!wasSimulated) {
+            position?.let { saveCar(it.lat, it.lon) }
+            TripStats.saveAndReset(appContext)
+        }
         status = "You have arrived"
     }
 
-    /** Sends at most once per second. Navigation is sent when the turn or distance changes,
-     *  and at least every 5 s so the cluster never shows "No signal" (10 s timeout in the spec). */
-    private fun pushToCluster(m: GattSpec.Maneuver, dist: Int, streetName: String, kmh: Double) {
+    /** Sends at most once per second: when the turn changes, when the distance changes by 10 m or
+     *  more, and at least every 5 s so the cluster stays in step. */
+    private fun pushToCluster(m: GattSpec.Maneuver, dist: Int, streetName: String) {
+        if (rerouting) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastSentAt < 1000) return
-        val changed = m != lastSentManeuver || abs(dist - lastSentDistance) >= 10
+        // The final step ("arrive") is shown on the cluster as "go straight" until we get there.
+        val shown = if (m == GattSpec.Maneuver.ARRIVED) GattSpec.Maneuver.STRAIGHT else m
+        val changed = shown != lastSentManeuver || abs(dist - lastSentDistance) >= 10
         if (changed || now - lastNavSentAt > 5000) {
-            BleManager.sendNav(m, dist, streetName)
-            lastSentManeuver = m
+            BleManager.sendNav(shown, dist, streetName)
+            lastSentManeuver = shown
             lastSentDistance = dist
             lastNavSentAt = now
         }
-        BleManager.sendSpeed(kmh.roundToInt())
         lastSentAt = now
     }
 
     // ----- Location -----
 
-    /** Gives the callback a recent location: the cached one if under 2 minutes old, otherwise
-     *  a fresh fix (waiting up to 8 s), otherwise whatever is cached. */
     private fun withLocation(onResult: (Location?) -> Unit) {
         val cached = lastKnownLocation()
         if (cached != null && System.currentTimeMillis() - cached.time < FRESH_LOCATION_MS) {
             onResult(cached)
             return
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            onResult(cached)
-            return
-        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) { onResult(cached); return }
         val provider = when {
-            locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) ->
-                LocationManager.NETWORK_PROVIDER
-            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) ->
-                LocationManager.GPS_PROVIDER
-            else -> {
-                onResult(cached)
-                return
-            }
+            locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> LocationManager.NETWORK_PROVIDER
+            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> LocationManager.GPS_PROVIDER
+            else -> { onResult(cached); return }
         }
-
         var delivered = false
         val signal = CancellationSignal()
         val timeout = object : Runnable {
@@ -771,24 +651,15 @@ object Navigator {
     }
 
     private fun lastKnownLocation(): Location? =
-        listOf(
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        ).mapNotNull {
-            try {
-                locationManager.getLastKnownLocation(it)
-            } catch (_: Exception) {
-                null
-            }
-        }.maxByOrNull { it.time }
+        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+            .mapNotNull { try { locationManager.getLastKnownLocation(it) } catch (_: Exception) { null } }
+            .maxByOrNull { it.time }
 
     // ----- Helpers -----
 
     private fun mapManeuver(type: String, modifier: String): GattSpec.Maneuver = when {
         type == "arrive" -> GattSpec.Maneuver.ARRIVED
-        type == "roundabout" || type == "rotary" || type == "roundabout turn" ->
-            GattSpec.Maneuver.ROUNDABOUT
+        type == "roundabout" || type == "rotary" || type == "roundabout turn" -> GattSpec.Maneuver.ROUNDABOUT
         modifier == "uturn" -> GattSpec.Maneuver.U_TURN
         modifier == "left" || modifier == "sharp left" -> GattSpec.Maneuver.LEFT
         modifier == "slight left" -> GattSpec.Maneuver.SLIGHT_LEFT

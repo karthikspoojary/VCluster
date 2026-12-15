@@ -1,7 +1,9 @@
 package com.example.vcluster
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -42,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -51,7 +54,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -68,6 +71,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -75,24 +79,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
-// ---- Design tokens: royal blue, sun yellow and pin red, as in the GPS reference ----
-private val Bg = Color(0xFFF2F5FA)
-private val Panel = Color.White
-private val Track = Color(0xFFE3E9F2)
-private val Ink = Color(0xFF0F1B2D)
-private val Muted = Color(0xFF66768C)
-private val Accent = Color(0xFF1F5BFF)
-private val Warn = Color(0xFFF59E0B)
-private val Danger = Color(0xFFE5372E)
-private val Ok = Color(0xFF1FA971)
-private val PinRed = Color(0xFFE5372E)
+// ---- Design tokens: dark automotive theme ----
+private val Bg = Color(0xFF080E16)
+private val Panel = Color(0xFF14232E)
+private val Track = Color(0xFF223646)
+private val Ink = Color(0xFFFFFFFF)
+private val Muted = Color(0xFF94A3B8)
+private val Ok = Color(0xFF4ADE80)
+private val Accent = Color(0xFF38BDF8)
+private val Danger = Color(0xFFEF4444)
+private val Warn = Color(0xFFFACC15)
+private val PinRed = Color(0xFFEF4444)
 
 private val PanelShape = RoundedCornerShape(24.dp)
 private val ButtonShape = RoundedCornerShape(14.dp)
-
-private const val LOW_FUEL_PERCENT = 15
-private const val LOW_BATTERY_MV = 11_500
 
 class MainActivity : ComponentActivity() {
 
@@ -103,6 +107,7 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
             if (result.values.all { it }) {
                 BleManager.startScan()
+                withLocation(required = false) { SpeedSource.start() }
             } else {
                 BleManager.statusText = "Bluetooth permission is needed to find the cluster"
             }
@@ -110,6 +115,7 @@ class MainActivity : ComponentActivity() {
 
     private val locationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) SpeedSource.start()
             val action = pendingAction
             val needed = pendingNeedsPermission
             pendingAction = null
@@ -123,30 +129,40 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val clear = android.graphics.Color.TRANSPARENT
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(clear, clear),
-            navigationBarStyle = SystemBarStyle.light(clear, clear)
+            statusBarStyle = SystemBarStyle.dark(clear),
+            navigationBarStyle = SystemBarStyle.dark(clear)
         )
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         initMaps(applicationContext)
         BleManager.init(applicationContext)
         Navigator.init(applicationContext)
+        SpeedSource.init(applicationContext)
+        CrashDetector.init(applicationContext)
+        TripStats.load(applicationContext)
+        if (hasLocationPermission()) SpeedSource.start()
         if (hasBluetoothPermissions()) BleManager.autoConnect()
         setContent {
             MaterialTheme(
-                colorScheme = lightColorScheme(
+                colorScheme = darkColorScheme(
                     primary = Accent,
-                    onPrimary = Color.White,
+                    onPrimary = Bg,
                     background = Bg,
+                    onBackground = Ink,
                     surface = Panel,
                     onSurface = Ink,
+                    surfaceVariant = Panel,
                     onSurfaceVariant = Muted,
-                    outline = Color(0xFFC9D3E1)
+                    outline = Track,
+                    error = Danger,
+                    onError = Ink
                 )
             ) {
                 AppRoot(
                     onScan = ::scanWithPermission,
                     onFind = ::findWithLocation,
-                    onStartTrip = ::startTripWithPermission
+                    onStartTrip = ::startTripWithPermission,
+                    onFindPump = ::findPumpWithLocation,
+                    onSaveCar = ::saveCarWithLocation
                 )
             }
         }
@@ -163,21 +179,24 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+
     private fun scanWithPermission() {
         val missing = bluetoothPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isEmpty()) BleManager.startScan()
-        else bluetoothPermissionLauncher.launch(missing.toTypedArray())
+        if (missing.isEmpty()) {
+            BleManager.startScan()
+            withLocation(required = false) { SpeedSource.start() }   // location is needed for live speed
+        } else {
+            bluetoothPermissionLauncher.launch(missing.toTypedArray())
+        }
     }
 
-    /** Runs the action once location permission is granted. If [required] is false, the action
-     *  still runs after a refusal (search works without location, just not sorted by distance). */
     private fun withLocation(required: Boolean, action: () -> Unit) {
-        val granted = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
+        if (hasLocationPermission()) {
             action()
         } else {
             pendingAction = action
@@ -191,6 +210,12 @@ class MainActivity : ComponentActivity() {
 
     private fun startTripWithPermission(simulate: Boolean) =
         withLocation(required = true) { Navigator.start(simulate) }
+
+    private fun findPumpWithLocation() =
+        withLocation(required = false) { Navigator.findNearestPump() }
+
+    private fun saveCarWithLocation() =
+        withLocation(required = true) { Navigator.saveParkingHere() }
 }
 
 // =====================================================================
@@ -201,7 +226,9 @@ class MainActivity : ComponentActivity() {
 private fun AppRoot(
     onScan: () -> Unit,
     onFind: (String) -> Unit,
-    onStartTrip: (Boolean) -> Unit
+    onStartTrip: (Boolean) -> Unit,
+    onFindPump: () -> Unit,
+    onSaveCar: () -> Unit
 ) {
     var tab by remember { mutableStateOf(0) }
     var devMode by remember { mutableStateOf(false) }
@@ -223,17 +250,24 @@ private fun AppRoot(
                         .padding(horizontal = 20.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    if (tab == 0) ClusterTab(onScan, devMode) else DriveTab(onFind, onStartTrip)
+                    when (tab) {
+                        0 -> ClusterTab(onScan, devMode)
+                        1 -> DriveTab(onFind, onStartTrip, onFindPump, onSaveCar)
+                        2 -> TripTab()
+                        else -> DemoTab()
+                    }
                 }
                 TabBar(selected = tab, onSelect = { tab = it })
             }
         }
+        CrashDialog()
     }
 }
 
 @Composable
 private fun Header(devMode: Boolean, onStatusClick: () -> Unit, onTitleLongPress: () -> Unit) {
     val (label, color) = when {
+        DemoMode.active -> "Simulated" to Warn
         Demo.running -> "Demo mode" to Warn
         BleManager.state == ConnState.IDLE -> "Not connected" to Muted
         BleManager.state == ConnState.SCANNING -> "Scanning" to Warn
@@ -258,7 +292,7 @@ private fun Header(devMode: Boolean, onStatusClick: () -> Unit, onTitleLongPress
                 Modifier.size(36.dp).background(Accent, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                ManeuverIcon(GattSpec.Maneuver.STRAIGHT, Modifier.size(20.dp), Color.White)
+                ManeuverIcon(GattSpec.Maneuver.STRAIGHT, Modifier.size(20.dp), Bg)
             }
             Spacer(Modifier.width(10.dp))
             Text("VCluster", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -282,7 +316,7 @@ private fun Header(devMode: Boolean, onStatusClick: () -> Unit, onTitleLongPress
 private fun TabBar(selected: Int, onSelect: (Int) -> Unit) {
     Surface(color = Panel, shadowElevation = 8.dp) {
         Row(Modifier.fillMaxWidth()) {
-            listOf("Cluster", "Drive").forEachIndexed { i, label ->
+            listOf("Cluster", "Drive", "Trip", "Demo").forEachIndexed { i, label ->
                 Column(
                     modifier = Modifier
                         .weight(1f)
@@ -425,8 +459,24 @@ private fun ScanVisual(active: Boolean) {
 private fun ConnectedView(devMode: Boolean) {
     val fuel = BleManager.fuelPercent
     val mv = BleManager.batteryMv
-    val fuelLow = fuel != null && fuel < LOW_FUEL_PERCENT
-    val batteryLow = mv != null && mv < LOW_BATTERY_MV
+    val fuelLow = GattSpec.isLowFuel(fuel)
+    val batteryLow = GattSpec.isLowBattery(mv)
+    val fuelColor = when {
+        fuel != null && fuel <= 15 -> Danger
+        fuel != null && fuel <= 30 -> Warn
+        else -> Ok
+    }
+    val batteryColor = when {
+        mv != null && mv < 11_000 -> Danger
+        mv != null && mv < 12_000 -> Warn
+        else -> Ok
+    }
+    val (gpsText, gpsColor) = when (SpeedSource.gpsStatus) {
+        GpsStatus.UNAVAILABLE -> "GPS unavailable" to Muted
+        GpsStatus.STATIONARY -> "GPS: stationary" to Ok
+        GpsStatus.MOVING -> "GPS: moving" to Ok
+        GpsStatus.SIMULATED -> "Simulated speed" to Warn
+    }
 
     Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -436,15 +486,37 @@ private fun ConnectedView(devMode: Boolean) {
                     fraction = (fuel ?: 0) / 100f,
                     value = if (fuel != null) "$fuel%" else "--",
                     label = "Fuel",
-                    color = if (fuelLow) Danger else Accent
+                    color = fuelColor
                 )
                 ArcGauge(
                     modifier = Modifier.weight(1f),
-                    fraction = (((mv ?: 10_000) - 10_000) / 4_500f).coerceIn(0f, 1f),
+                    fraction = (((mv ?: 10_000) - 10_000) / 4_000f).coerceIn(0f, 1f),
                     value = if (mv != null) "%.1f V".format(mv / 1000f) else "--",
                     label = "Battery",
-                    color = if (batteryLow) Danger else Accent
+                    color = batteryColor
                 )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("${SpeedSource.currentKmh} km/h", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    Text("Speed", fontSize = 13.sp, color = Muted)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        if (fuel != null) "~${GattSpec.rangeKm(fuel)} km" else "-- km",
+                        fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Accent
+                    )
+                    Text("Range (estimate)", fontSize = 13.sp, color = Muted)
+                }
+            }
+            Text("Range assumes a 40 L tank at 15 km/L, like the cluster.", fontSize = 12.sp, color = Muted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip(gpsText, gpsColor)
+                if (BleManager.mapReady) Chip("Map link ready", Ok)
             }
             if (fuelLow || batteryLow) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -524,7 +596,12 @@ private fun TestPanel() {
 // =====================================================================
 
 @Composable
-private fun DriveTab(onFind: (String) -> Unit, onStartTrip: (Boolean) -> Unit) {
+private fun DriveTab(
+    onFind: (String) -> Unit,
+    onStartTrip: (Boolean) -> Unit,
+    onFindPump: () -> Unit,
+    onSaveCar: () -> Unit
+) {
     var query by remember { mutableStateOf("") }
 
     Text("Where to?", fontSize = 26.sp, fontWeight = FontWeight.Bold)
@@ -545,12 +622,6 @@ private fun DriveTab(onFind: (String) -> Unit, onStartTrip: (Boolean) -> Unit) {
         modifier = Modifier.fillMaxWidth().height(52.dp),
         onClick = { onFind(query) }
     )
-
-    OutlinedButton(
-        onClick = { Navigator.startOfflineDemo() },
-        shape = ButtonShape,
-        modifier = Modifier.fillMaxWidth()
-    ) { Text("Offline demo route") }
 
     // Nearest matches, closest first
     Navigator.results.forEach { place ->
@@ -602,6 +673,29 @@ private fun DriveTab(onFind: (String) -> Unit, onStartTrip: (Boolean) -> Unit) {
 
     Navigator.destinationName?.let { name -> RoutePreviewCard(name, onStartTrip) }
 
+    if (GattSpec.isLowFuel(BleManager.fuelPercent)) {
+        Surface(color = Danger.copy(alpha = 0.12f), shape = PanelShape) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Fuel is low (${BleManager.fuelPercent}%)", fontWeight = FontWeight.Bold, color = Danger)
+                PrimaryButton(
+                    text = "Find nearest petrol station",
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    onClick = onFindPump
+                )
+            }
+        }
+    }
+
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Find my car", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedButton(onClick = onSaveCar, shape = ButtonShape) { Text("Save parking here") }
+                PrimaryButton(text = "Route to car", enabled = Navigator.carSaved, onClick = { Navigator.goToCar() })
+            }
+        }
+    }
+
     Text(Navigator.status, fontSize = 14.sp, color = Muted)
 }
 
@@ -622,7 +716,7 @@ private fun RoutePreviewCard(name: String, onStartTrip: (Boolean) -> Unit) {
                 )
                 if (!hasRoute) {
                     Box(
-                        Modifier.fillMaxSize().background(Color(0xCCFFFFFF)),
+                        Modifier.fillMaxSize().background(Bg.copy(alpha = 0.8f)),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -702,7 +796,7 @@ private fun TripScreen() {
         // Next turn banner
         Surface(
             color = Accent,
-            contentColor = Color.White,
+            contentColor = Bg,
             shape = RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp),
             shadowElevation = 8.dp,
             modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth()
@@ -717,8 +811,8 @@ private fun TripScreen() {
                 ManeuverIcon(
                     Navigator.maneuver,
                     Modifier.size(72.dp),
-                    Color.White,
-                    Color.White.copy(alpha = 0.35f)
+                    Bg,
+                    Bg.copy(alpha = 0.35f)
                 )
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.Bottom) {
@@ -726,7 +820,7 @@ private fun TripScreen() {
                         Text(
                             " $unit",
                             fontSize = 18.sp,
-                            color = Color.White.copy(alpha = 0.85f),
+                            color = Bg.copy(alpha = 0.85f),
                             modifier = Modifier.padding(bottom = 7.dp)
                         )
                     }
@@ -777,15 +871,16 @@ private fun TripScreen() {
                 }
                 if (linked && fuel != null && mv != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Chip("Fuel $fuel%", if (fuel < LOW_FUEL_PERCENT) Danger else Muted)
+                        Chip("Fuel $fuel%", if (GattSpec.isLowFuel(fuel)) Danger else Muted)
                         Chip(
                             "Battery %.1f V".format(mv / 1000f),
-                            if (mv < LOW_BATTERY_MV) Danger else Muted
+                            if (GattSpec.isLowBattery(mv)) Danger else Muted
                         )
                     }
                 }
                 if (Navigator.simulating) {
                     Column {
+                        Chip("SIMULATED DRIVE", Warn)
                         Text(
                             "Simulated speed: ${Navigator.simSpeedKmh} km/h",
                             fontSize = 14.sp,
@@ -835,7 +930,12 @@ private fun PrimaryButton(
         enabled = enabled,
         shape = ButtonShape,
         modifier = modifier,
-        colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.White)
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Accent,
+            contentColor = Bg,
+            disabledContainerColor = Track,
+            disabledContentColor = Muted
+        )
     ) { Text(text, fontWeight = FontWeight.SemiBold) }
 }
 
@@ -915,4 +1015,208 @@ private fun ManeuverIcon(
             }
         }
     }
+}
+
+// =====================================================================
+// Trip tab, Demo tab, crash dialog
+// =====================================================================
+
+@Composable
+private fun StatCell(label: String, value: String, modifier: Modifier = Modifier, color: Color = Ink) {
+    Column(modifier) {
+        Text(label, fontSize = 13.sp, color = Muted)
+        Text(value, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = color)
+    }
+}
+
+private fun formatClock(seconds: Int): String = "%d:%02d".format(seconds / 60, seconds % 60)
+
+@Composable
+private fun TripTab() {
+    val gpsOk = SpeedSource.gpsStatus == GpsStatus.MOVING || SpeedSource.gpsStatus == GpsStatus.STATIONARY
+    val ecoColor = if (TripStats.eco >= 80) Ok else if (TripStats.eco >= 50) Warn else Danger
+
+    Text("Trip statistics", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+    Chip(if (gpsOk) "Counting from live GPS" else "Waiting for a valid GPS speed", if (gpsOk) Ok else Muted)
+
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Row(Modifier.fillMaxWidth()) {
+                StatCell("Distance", formatDistance(TripStats.distanceM), Modifier.weight(1f))
+                StatCell("Duration", formatClock(TripStats.seconds), Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth()) {
+                StatCell("Average speed", "${TripStats.avgKmh} km/h", Modifier.weight(1f))
+                StatCell("Max speed", "${TripStats.maxKmh} km/h", Modifier.weight(1f))
+            }
+            StatCell("Eco score", "${TripStats.eco} / 100", color = ecoColor)
+        }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        val ctx = LocalContext.current
+        PrimaryButton(text = "Save and reset", onClick = { TripStats.saveAndReset(ctx) })
+        OutlinedButton(onClick = { TripStats.reset() }, shape = ButtonShape) { Text("Reset") }
+    }
+    Text(
+        "Uses valid live GPS speed only. Simulated speed from demo mode is never counted. " +
+                "The cluster keeps its own separate estimate.",
+        fontSize = 13.sp, color = Muted
+    )
+
+    if (TripStats.history.isNotEmpty()) {
+        Text("Trip history", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        val fmt = remember { SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()) }
+        TripStats.history.take(5).forEach { t ->
+            Surface(
+                color = Panel, contentColor = Ink, shape = RoundedCornerShape(18.dp),
+                shadowElevation = 2.dp, modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    Modifier.padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(fmt.format(Date(t.time)), fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${formatDistance(t.distanceM)} · avg ${t.avgKmh} km/h · max ${t.maxKmh}",
+                            fontSize = 13.sp, color = Muted
+                        )
+                    }
+                    Chip("Eco ${t.eco}", if (t.eco >= 80) Ok else if (t.eco >= 50) Warn else Danger)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DemoTab() {
+    Text("Demo mode", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+
+    if (!DemoMode.active) {
+        Text(
+            "Sends simulated speed and turns to the cluster over Bluetooth, for indoor demos. " +
+                    "Live GPS speed is paused while demo mode is on.",
+            fontSize = 15.sp, color = Muted
+        )
+        if (BleManager.state != ConnState.CONNECTED) {
+            Chip("Not connected: use the Cluster tab first", Warn)
+        }
+        PrimaryButton(
+            text = "Start demo mode",
+            enabled = !Navigator.active,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            onClick = { DemoMode.start() }
+        )
+        return
+    }
+
+    Chip("SIMULATED DATA: not from GPS", Warn)
+
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Speed: ${SpeedSource.simulatedKmh} km/h", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Slider(
+                value = SpeedSource.simulatedKmh.toFloat(),
+                onValueChange = { DemoMode.setSpeed(it.toInt()) },
+                valueRange = 0f..160f,
+                colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
+            )
+            Text("Distance to turn: ${DemoMode.distance} m", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Slider(
+                value = DemoMode.distance.toFloat(),
+                onValueChange = { DemoMode.distance = (it / 10).toInt() * 10 },
+                onValueChangeFinished = { DemoMode.pushDistance() },
+                valueRange = 0f..2000f,
+                colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
+            )
+        }
+    }
+
+    val manual = !DemoMode.journeyRunning
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        PrimaryButton(text = "Left", enabled = manual, modifier = Modifier.weight(1f)) { DemoMode.sendTurn(GattSpec.Maneuver.LEFT) }
+        PrimaryButton(text = "Right", enabled = manual, modifier = Modifier.weight(1f)) { DemoMode.sendTurn(GattSpec.Maneuver.RIGHT) }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        PrimaryButton(text = "Straight", enabled = manual, modifier = Modifier.weight(1f)) { DemoMode.sendTurn(GattSpec.Maneuver.STRAIGHT) }
+        PrimaryButton(text = "U-turn", enabled = manual, modifier = Modifier.weight(1f)) { DemoMode.sendTurn(GattSpec.Maneuver.U_TURN) }
+    }
+    OutlinedButton(
+        onClick = { DemoMode.clearNav() },
+        shape = ButtonShape,
+        modifier = Modifier.fillMaxWidth().height(48.dp)
+    ) { Text("Clear navigation") }
+
+    Surface(color = Panel, contentColor = Ink, shape = PanelShape, shadowElevation = 2.dp) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Automatic simulated journey", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                if (DemoMode.journeyText.isNotEmpty()) DemoMode.journeyText
+                else "Runs a preset set of turns at the speed above.",
+                fontSize = 14.sp, color = Muted
+            )
+            if (DemoMode.journeyRunning) {
+                OutlinedButton(onClick = { DemoMode.stopJourney() }, shape = ButtonShape) { Text("Stop journey") }
+            } else {
+                PrimaryButton(text = "Start journey", onClick = { DemoMode.startJourney() })
+            }
+        }
+    }
+
+    OutlinedButton(
+        onClick = { CrashDetector.trigger(test = true) },
+        shape = ButtonShape,
+        modifier = Modifier.fillMaxWidth().height(48.dp)
+    ) { Text("Test crash alert") }
+
+    OutlinedButton(
+        onClick = { DemoMode.stop() },
+        shape = ButtonShape,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
+        modifier = Modifier.fillMaxWidth().height(52.dp)
+    ) { Text("Stop demo mode", fontWeight = FontWeight.SemiBold) }
+}
+
+@Composable
+private fun CrashDialog() {
+    if (!CrashDetector.alertActive) return
+    val ctx = LocalContext.current
+    AlertDialog(
+        onDismissRequest = {},
+        containerColor = Panel,
+        titleContentColor = Danger,
+        textContentColor = Ink,
+        title = {
+            Text(
+                if (CrashDetector.isTest) "Crash alert (TEST)" else "Possible crash detected",
+                fontWeight = FontWeight.Bold, color = Danger
+            )
+        },
+        text = {
+            Text(
+                if (CrashDetector.escalated)
+                    "No response. If you need help, open the dialler and call emergency services."
+                else
+                    "Tap I'm OK within ${CrashDetector.secondsLeft} s, or emergency options will appear."
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { CrashDetector.dismiss() },
+                colors = ButtonDefaults.buttonColors(containerColor = Danger, contentColor = Color.White)
+            ) { Text("I'm OK") }
+        },
+        dismissButton = {
+            if (CrashDetector.escalated) {
+                OutlinedButton(onClick = {
+                    try {
+                        ctx.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:112")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    } catch (_: Exception) { }
+                }) { Text("Open dialler (112)") }
+            }
+        }
+    )
 }
