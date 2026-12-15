@@ -26,7 +26,7 @@ object MapStreamer {
     private const val REFETCH_AFTER_M = 300.0
     private const val MIN_GAP_MS = 3_000L
     private const val POSE_EVERY_MS = 900L
-    private const val RETRY_ROADS_MS = 30_000L
+    private const val RETRY_ROADS_MS = 8_000L
     private const val EDGE_X = 45.0
     private const val EDGE_Y = 25.0
     private val OVERPASS = listOf(
@@ -53,6 +53,17 @@ object MapStreamer {
     private var cacheCentre: LatLng? = null
 
     fun routeChanged() { needFrame = true }
+
+    fun prefetch(pos: LatLng) {
+        val c = cacheCentre
+        if (c != null && distanceM(c, pos) < REFETCH_AFTER_M) return
+        Thread {
+            try {
+                val w = fetchWays(pos)
+                main.post { cache = w; cacheCentre = pos }
+            } catch (_: Exception) { }
+        }.start()
+    }
 
     /** Forget the current frame (connection lost or trip ended). Sends nothing. */
     fun reset() {
@@ -136,7 +147,7 @@ object MapStreamer {
             main.post {
                 if (myEpoch != epoch) return@post
                 building = false
-                if (fetched) { cache = ways; cacheCentre = pos }
+                if (fetched && ways.isNotEmpty()) { cache = ways; cacheCentre = pos }
                 roadsFailedAt = if (failed) SystemClock.elapsedRealtime() else 0L
                 BleManager.sendMapFrame(packets)
                 anchor = pos
@@ -148,15 +159,16 @@ object MapStreamer {
     }
 
     private fun fetchWays(c: LatLng): List<Way> {
-        val q = "[out:json][timeout:15];way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|" +
+        val q = "[out:json][timeout:10];way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|" +
                 "unclassified|residential|living_street|motorway_link|trunk_link|primary_link|" +
                 "secondary_link|tertiary_link)\$\"](around:$FETCH_RADIUS_M,${c.lat},${c.lon});out geom;"
         var json: String? = null
         for (base in OVERPASS) {
-            try { json = httpGet(base + "?data=" + URLEncoder.encode(q, "UTF-8")); break } catch (_: Exception) { }
+            try { json = httpGet(base + "?data=" + URLEncoder.encode(q, "UTF-8"), 10_000); break } catch (_: Exception) { }
         }
         val root = JSONObject(json ?: throw IllegalStateException("Overpass unreachable"))
-        val els = root.optJSONArray("elements") ?: return emptyList()
+        val els = root.optJSONArray("elements") ?: throw IllegalStateException("no elements")
+        if (els.length() == 0 && root.has("remark")) throw IllegalStateException("Overpass busy")
         val out = ArrayList<Way>(els.length())
         for (i in 0 until els.length()) {
             val e = els.getJSONObject(i)
@@ -360,10 +372,10 @@ object MapStreamer {
         return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
     }
 
-    private fun httpGet(url: String): String {
+    private fun httpGet(url: String, readMs: Int = 20_000): String {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 10_000
-        c.readTimeout = 25_000
+        c.connectTimeout = 6_000
+        c.readTimeout = readMs
         c.setRequestProperty("User-Agent", "VClusterStudentProject/1.0")
         try {
             return c.inputStream.bufferedReader().use { it.readText() }

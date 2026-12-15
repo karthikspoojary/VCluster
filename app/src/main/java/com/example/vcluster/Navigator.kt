@@ -237,6 +237,7 @@ object Navigator {
                 return@withLocation
             }
             position = LatLng(origin.latitude, origin.longitude)
+            MapStreamer.prefetch(LatLng(origin.latitude, origin.longitude))
             val oLat = origin.latitude
             val oLon = origin.longitude
             val dLat = destLat
