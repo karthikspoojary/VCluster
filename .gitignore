@@ -14,7 +14,7 @@ build/
 .externalNativeBuild
 .cxx
 .kotlin/
-
+.idea/
 # Signing keys
 *.jks
 *.keystore
