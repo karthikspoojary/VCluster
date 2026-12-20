@@ -19,7 +19,7 @@ Built for the **Visteon Scholars programme**, December 2026.
 
 | | | |
 |---|---|---|
-| ![Prototype](docs/images/cluster-prototype.jpg) | ![Cluster Map page](docs/images/cluster-map.jpg) | ![App screens](docs/images/app-screens.png) |
+| ![Prototype](docs/images/cluster-prototype.jpeg) | ![Cluster Map page](docs/images/cluster-map.jpeg) | ![App screens](docs/images/app-screens.png) |
 | Complete prototype | Cluster Map page | Android app screens |
 
 
